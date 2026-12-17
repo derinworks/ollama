@@ -1,0 +1,16 @@
+# Hook 3: Surface reachable P2P RPC peer GPUs in discover/runner.go (or discover/gpu.go)
+#
+# Inside GPUDevices(ctx, ...) after local GPU discovery completes, append remote peer devices:
+#
+#   for _, peer := range ProbeRPCPeers(ctx) {
+#       devices = append(devices, ml.DeviceInfo{
+#           DeviceID: ml.DeviceID{
+#               ID:      "rpc://" + peer.Endpoint.RPCAddr,
+#               Library: "rpc",
+#           },
+#           Name:        "RPC:" + peer.PeerNodeID,
+#           Description: "Remote P2P RPC GPU (" + peer.Endpoint.RPCAddr + ")",
+#           TotalMemory: peer.TotalVRAMBytes,
+#           FreeMemory:  peer.FreeVRAMBytes,
+#       })
+#   }

@@ -1,0 +1,11 @@
+# Hook 4: Pass --rpc and --tensor-split into llama-server subprocess in llm/llama_server.go
+#
+# 1) Add an optional field on llamaServerRunner (or pass *RPCPlan into NewLlamaServer):
+#
+#    rpcPlan *RPCPlan
+#
+# 2) Inside startLlamaServer(...) right before exec.Command(exe, params...):
+#
+#    params = AppendRPCArgs(params, s.rpcPlan)
+#    cmd := exec.Command(exe, params...)
+#    cmd.Env = EnsureRPCLibraryEnv(cmd.Env)
