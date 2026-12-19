@@ -1,0 +1,50 @@
+# Hook 5: Wire RPCCoordinator into server/routes.go and server/sched.go
+#
+# A) In server/routes.go (inside Serve / GenerateRoutes):
+#
+#    rpcCoord := NewRPCCoordinator(
+#        func(ctx context.Context) (uint64, uint64) {
+#            var total, free uint64
+#            for _, g := range s.sched.getGpuFn(ctx, nil) {
+#                if g.Library == "rpc" || g.Library == "cpu" {
+#                    continue
+#                }
+#                total += g.TotalMemory
+#                free += g.FreeMemory
+#            }
+#            return total, free
+#        },
+#        func(ctx context.Context) error {
+#            s.sched.unloadAllRunners() // Evict idle local models before handing VRAM to peer
+#            return nil
+#        },
+#    )
+#    if rpcCoord != nil {
+#        if err := rpcCoord.Start(ctx); err != nil {
+#            slog.Warn("p2p-rpc supervisor failed to start", "error", err)
+#        }
+#        defer rpcCoord.Stop()
+#        rpcCoord.RegisterRoutes(r)
+#        s.sched.rpcCoord = rpcCoord
+#    }
+#
+# B) In server/sched.go:
+#
+#    1. Add `rpcCoord *RPCCoordinator` to Scheduler and `rpcPlan *llm.RPCPlan` to runnerRef.
+#    2. Before calling s.newServerFn(...) in load():
+#
+#       var rpcPlan *llm.RPCPlan
+#       if s.rpcCoord != nil {
+#           rpcPlan, err = s.rpcCoord.AcquirePlanForModel(req.ctx, req.model.Name, requiredVRAM, localFreeVRAM)
+#           if err != nil {
+#               return err
+#           }
+#       }
+#       // Pass rpcPlan into runner creation and store on runnerRef.rpcPlan
+#
+#    3. Inside runnerRef.unload() / Close():
+#
+#       if s.rpcCoord != nil && runner.rpcPlan != nil {
+#           s.rpcCoord.ReleasePlan(runner.rpcPlan)
+#           runner.rpcPlan = nil
+#       }

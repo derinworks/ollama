@@ -351,6 +351,12 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_CREATE_REMOTE":        {"OLLAMA_CREATE_REMOTE", CreateRemote(), "Force model creation through the server API even when the server is local"},
 		"OLLAMA_EDITOR":               {"OLLAMA_EDITOR", Editor(), "Path to editor for interactive prompt editing (Ctrl+G)"},
 		"OLLAMA_REMOTES":              {"OLLAMA_REMOTES", Remotes(), "Allowed hosts for remote models (default \"ollama.com\")"},
+		"OLLAMA_RPC_PEERS":            {"OLLAMA_RPC_PEERS", strings.Join(RPCPeers(), ","), "Comma-separated P2P RPC peer endpoints (host:rpc_port[@http_port])"},
+		"OLLAMA_RPC_LISTEN":           {"OLLAMA_RPC_LISTEN", RPCListen(), "TCP host:port for embedded local ggml-rpc-server worker"},
+		"OLLAMA_RPC_CACHE":            {"OLLAMA_RPC_CACHE", RPCCache(), "Enable disk tensor caching on local RPC worker"},
+		"OLLAMA_RPC_NODE_ID":          {"OLLAMA_RPC_NODE_ID", RPCNodeID(), "Node ID for P2P RPC lease ownership and tie-breaking"},
+		"OLLAMA_RPC_LEASE_TTL":        {"OLLAMA_RPC_LEASE_TTL", RPCLeaseTTL(), "Lease TTL for remote peer VRAM reservations"},
+		"OLLAMA_RPC_REQUIRE_SECRET":   {"OLLAMA_RPC_REQUIRE_SECRET", RPCRequireSecret(), "Require OLLAMA_RPC_SECRET on non-loopback RPC control requests"},
 
 		// Informational
 		"HTTP_PROXY":  {"HTTP_PROXY", String("HTTP_PROXY")(), "HTTP proxy"},

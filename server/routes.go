@@ -2396,6 +2396,32 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 		return nil, err
 	}
 
+	rpcCoord := NewRPCCoordinator(
+		func(ctx context.Context) (uint64, uint64) {
+			var total, free uint64
+			for _, g := range s.sched.getGpuFn(ctx, nil) {
+				if g.Library == "rpc" || g.Library == "cpu" {
+					continue
+				}
+				total += g.TotalMemory
+				free += g.FreeMemory
+			}
+			return total, free
+		},
+		func(ctx context.Context) error {
+			s.sched.unloadAllRunners() // Evict idle local models before handing VRAM to peer
+			return nil
+		},
+	)
+	if rpcCoord != nil {
+		if err := rpcCoord.Start(ctx); err != nil {
+			slog.Warn("p2p-rpc supervisor failed to start", "error", err)
+		}
+		defer rpcCoord.Stop()
+		rpcCoord.RegisterRoutes(r)
+		s.sched.rpcCoord = rpcCoord
+	}
+
 	corsConfig := cors.DefaultConfig()
 	corsConfig.AllowWildcard = true
 	corsConfig.AllowBrowserExtensions = true
