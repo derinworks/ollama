@@ -175,6 +175,8 @@ set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_SUBPROCESS OFF CACHE BOOL "" FORCE)
 
+include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/ggml_rpc.cmake)
+
 FetchContent_Declare(
     llama_cpp
     GIT_REPOSITORY "https://github.com/ggml-org/llama.cpp.git"
@@ -183,6 +185,10 @@ FetchContent_Declare(
     ${_ollama_compat_patch_cmd}
 )
 FetchContent_MakeAvailable(llama_cpp)
+
+if(OLLAMA_ENABLE_P2P_RPC)
+    ollama_install_p2p_rpc_targets()
+endif()
 
 if(NOT COMMAND license_add_file)
     message(FATAL_ERROR "llama.cpp license registry (cmake/license.cmake) not found; check the llama.cpp update")

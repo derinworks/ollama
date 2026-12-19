@@ -79,6 +79,8 @@ type Scheduler struct {
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
+	
+	rpcCoord *RPCCoordinator
 }
 
 // loadedModelsForName returns models still owned by loaded runners. The models
@@ -581,6 +583,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	var rpcPlan *llm.RPCPlan
 
 	if llama == nil {
 		var err error
@@ -637,6 +640,14 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
+			
+       			if s.rpcCoord != nil {
+           			rpcPlan, err = s.rpcCoord.AcquirePlanForModel(req.ctx, req.model.Name, requiredVRAM, localFreeVRAM)
+           			if err != nil {
+               				return err
+           			}
+       			}
+
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -781,6 +792,7 @@ iGPUScan:
 		useMMapAuto:     req.useMMapAuto,
 		contextShift:    req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
 		trainContext:    trainContext,
+		rpcPlan:         rpcPlan,
 	}
 	runner.model.Store(req.model)
 	runner.numParallel = numParallel
@@ -1433,6 +1445,8 @@ type runnerRef struct {
 	contextShift bool
 	trainContext int
 	*api.Options
+
+	rpcPlan *llm.RPCPlan
 }
 
 // The refMu must already be held when calling unload
@@ -1448,6 +1462,11 @@ func (runner *runnerRef) unload() {
 	runner.Options = nil
 	runner.gpus = nil
 	runner.contextShift = false
+
+        if s.rpcCoord != nil && runner.rpcPlan != nil {
+           s.rpcCoord.ReleasePlan(runner.rpcPlan)
+           runner.rpcPlan = nil
+        }
 }
 
 func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool {

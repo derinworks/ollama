@@ -194,6 +194,9 @@ type llamaServerRunner struct {
 	launch                  llamaServerLaunchConfig
 	output                  *memoryParsingWriter
 	mmprojOffloadOOMRetried bool
+	
+	// For RPC support
+	rpcPlan *RPCPlan
 }
 
 type llamaServerLaunchConfig struct {
@@ -480,8 +483,12 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
 
+    	params = AppendRPCArgs(params, s.rpcPlan)
+
 	// Set up library paths for GPU backend discovery
 	cmd = exec.Command(exe, params...)
+
+    	cmd.Env = EnsureRPCLibraryEnv(cmd.Env)
 
 	if out != nil {
 		// os/exec serializes Write calls when stdout and stderr share a writer.
