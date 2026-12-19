@@ -79,7 +79,7 @@ type Scheduler struct {
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
-	
+
 	rpcCoord *RPCCoordinator
 }
 
@@ -640,13 +640,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
-			
-       			if s.rpcCoord != nil {
-           			rpcPlan, err = s.rpcCoord.AcquirePlanForModel(req.ctx, req.model.Name, requiredVRAM, localFreeVRAM)
-           			if err != nil {
-               				return err
-           			}
-       			}
+
+			if s.rpcCoord != nil {
+				rpcPlan, err = s.rpcCoord.AcquirePlanForModel(req.ctx, req.model.Name, requiredVRAM, localFreeVRAM)
+				if err != nil {
+					return err
+				}
+			}
 
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
@@ -1463,10 +1463,10 @@ func (runner *runnerRef) unload() {
 	runner.gpus = nil
 	runner.contextShift = false
 
-        if s.rpcCoord != nil && runner.rpcPlan != nil {
-           s.rpcCoord.ReleasePlan(runner.rpcPlan)
-           runner.rpcPlan = nil
-        }
+	if s.rpcCoord != nil && runner.rpcPlan != nil {
+		s.rpcCoord.ReleasePlan(runner.rpcPlan)
+		runner.rpcPlan = nil
+	}
 }
 
 func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool {
