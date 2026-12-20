@@ -1,10 +1,17 @@
-# Hook 1: Include cmake/ggml_rpc.cmake in llama/server/CMakeLists.txt (and/or root CMakeLists.txt)
+# Hook 1 (Ollama v0.40.24): Include cmake/ggml_rpc.cmake in llama/server/CMakeLists.txt
+#
+# Pre-check:
+#   Make sure cmake/ggml_rpc.cmake lives ONLY in cmake/ggml_rpc.cmake.
+#   If discover/ggml_rpc.cmake exists in your branch, delete it:
+#     git rm -f discover/ggml_rpc.cmake
+#
+# Edit: llama/server/CMakeLists.txt
 #
 # 1) Near the top of llama/server/CMakeLists.txt (BEFORE FetchContent_MakeAvailable(llama_cpp)):
 #
 #    include(${CMAKE_CURRENT_LIST_DIR}/../../cmake/ggml_rpc.cmake)
 #
-# 2) Immediately AFTER FetchContent_MakeAvailable(llama_cpp) (or add_subdirectory(ml/backend/ggml)):
+# 2) Immediately AFTER FetchContent_MakeAvailable(llama_cpp):
 #
 #    if(OLLAMA_ENABLE_P2P_RPC)
 #        ollama_install_p2p_rpc_targets()

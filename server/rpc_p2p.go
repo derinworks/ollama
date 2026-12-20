@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -15,6 +16,21 @@ import (
 	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/p2prpc"
 )
+
+// EstimateModelVRAM estimates required VRAM from the on-disk GGUF file size
+// plus a 20% KV-cache/overhead margin so scheduler hooks do not rely on
+// internal Model struct field names across Ollama releases.
+func EstimateModelVRAM(modelPath string) uint64 {
+	if modelPath == "" {
+		return 0
+	}
+	info, err := os.Stat(modelPath)
+	if err != nil || info.Size() <= 0 {
+		return 0
+	}
+	sz := uint64(info.Size())
+	return sz + sz/5
+}
 
 // RPCCoordinator integrates local worker supervision, peer lease HTTP endpoints,
 // and scheduler-level peer acquisition into the Ollama server daemon.
@@ -97,7 +113,7 @@ func (c *RPCCoordinator) Stop() {
 
 // RegisterRoutes mounts /api/internal/rpc/* endpoints on Ollama's Gin router.
 func (c *RPCCoordinator) RegisterRoutes(r *gin.Engine) {
-	if c == nil {
+	if c == nil || r == nil {
 		return
 	}
 	grp := r.Group("/api/internal/rpc", c.authMiddleware())
@@ -126,13 +142,8 @@ func (c *RPCCoordinator) AcquirePlanForModel(
 		return nil, nil
 	}
 
-	if err := c.localMgr.BeginLocalUse(); err != nil {
-		return nil, err
-	}
-
 	discovered := discover.ProbeRPCPeers(ctx)
 	if len(discovered) == 0 {
-		c.localMgr.EndLocalUse()
 		return nil, nil
 	}
 
@@ -146,11 +157,17 @@ func (c *RPCCoordinator) AcquirePlanForModel(
 		shortfall = requiredVRAMBytes - localFreeVRAMBytes
 	}
 
+	// Acquire remote peer leases BEFORE marking localBusy so symmetric tie-breaking
+	// in LocalLeaseManager.Acquire can yield cleanly without mutual denial.
 	leaseSet, err := c.peerClient.AcquirePeers(ctx, eps, shortfall, envconfig.RPCLeaseTTL(), modelName)
 	if err != nil {
-		c.localMgr.EndLocalUse()
 		slog.Warn("p2p-rpc proceeding with local hardware only", "model", modelName, "error", err)
 		return nil, nil
+	}
+
+	if err := c.localMgr.BeginLocalUse(); err != nil {
+		leaseSet.Close()
+		return nil, err
 	}
 
 	return &llm.RPCPlan{

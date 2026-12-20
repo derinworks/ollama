@@ -1,6 +1,18 @@
-# Hook 3: Surface reachable P2P RPC peer GPUs in discover/runner.go (or discover/gpu.go)
+# Hook 3 (Ollama v0.40.24): Surface reachable P2P RPC peer GPUs in discover/runner.go
 #
-# Inside GPUDevices(ctx, ...) after local GPU discovery completes, append remote peer devices:
+# Fixes compilation error:
+#   - `undefined: ProbeRPCPeers` (discover/rpc_p2p.go was missing while discover/ggml_rpc.cmake was present)
+# Fixes runtime panic:
+#   - discover/runner.go indexes `devices[i].LibraryPath[len(devices[i].LibraryPath)-1]`, so
+#     injected RPC ml.DeviceInfo entries MUST populate a non-empty LibraryPath slice (`[]string{ml.LibOllamaPath}`).
+#
+# Step 1: Ensure discover/rpc_p2p.go is in place and remove stray discover/ggml_rpc.cmake:
+#   git rm -f discover/ggml_rpc.cmake
+#   cp <zip>/discover/rpc_p2p.go discover/rpc_p2p.go
+#
+# Step 2: Edit discover/runner.go inside func GPUDevices(ctx context.Context, ...) []ml.DeviceInfo
+#   Place this block AFTER local device discovery/filtering completes (right before returning `devices`)
+#   so remote RPC devices bypass local CUDA/ROCm bootstrap init validation:
 #
 #   for _, peer := range ProbeRPCPeers(ctx) {
 #       devices = append(devices, ml.DeviceInfo{
@@ -10,7 +22,12 @@
 #           },
 #           Name:        "RPC:" + peer.PeerNodeID,
 #           Description: "Remote P2P RPC GPU (" + peer.Endpoint.RPCAddr + ")",
+#           LibraryPath: []string{ml.LibOllamaPath},
 #           TotalMemory: peer.TotalVRAMBytes,
 #           FreeMemory:  peer.FreeVRAMBytes,
 #       })
 #   }
+#
+# Verify:
+#   gofmt -w discover/runner.go discover/rpc_p2p.go
+#   go test -race ./discover/...

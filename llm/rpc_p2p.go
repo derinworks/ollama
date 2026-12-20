@@ -1,99 +1,103 @@
-package llm
+package discover
 
 import (
-	"fmt"
-	"math"
-	"os"
-	"path/filepath"
-	"strings"
+	"context"
+	"log/slog"
+	"sync"
+	"time"
 
+	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/p2prpc"
 )
 
-// RPCPlan holds the leased peer endpoints and proportional VRAM split weights
-// to pass into a llama-server runner subprocess.
-type RPCPlan struct {
-	LocalFreeVRAMBytes uint64
-	LeaseSet           *p2prpc.ActiveLeaseSet
+// RemotePeerDevice describes a reachable peer GPU discovered over TCP + control-plane HTTP.
+// Mapped into ml.DeviceInfo inside discover/runner.go (see patches/03-discover-hook.patch).
+type RemotePeerDevice struct {
+	Endpoint       p2prpc.PeerEndpoint
+	PeerNodeID     string
+	TotalVRAMBytes uint64
+	FreeVRAMBytes  uint64
+	RTT            time.Duration
+	Available      bool
 }
 
-// AppendRPCArgs appends --rpc and --tensor-split flags to llama-server argv when
-// remote peers have been leased for this runner.
-func AppendRPCArgs(params []string, plan *RPCPlan) []string {
-	if plan == nil || plan.LeaseSet == nil {
-		return params
-	}
-	leases := plan.LeaseSet.Leases()
-	if len(leases) == 0 {
-		return params
+// ProbeRPCPeers probes all endpoints in OLLAMA_RPC_PEERS concurrently.
+// Offline, suspended, or currently leased peers are skipped with a warning so
+// node startup and single-node inference never block on sleeping peers.
+func ProbeRPCPeers(ctx context.Context) []RemotePeerDevice {
+	rawPeers := envconfig.RPCPeers()
+	if len(rawPeers) == 0 {
+		return nil
 	}
 
-	addrs := make([]string, 0, len(leases))
-	weights := make([]string, 0, len(leases)+1)
+	timeout := envconfig.RPCProbeTimeout()
+	defaultHTTP := envconfig.RPCHTTPPort()
+	client := p2prpc.NewPeerClient(envconfig.RPCNodeID(), envconfig.RPCSecret(), timeout, nil)
 
-	toWeight := func(b uint64) string {
-		gib := float64(b) / float64(1<<30)
-		if gib < 0.5 {
-			gib = 0.5
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		results []RemotePeerDevice
+	)
+
+	for _, raw := range rawPeers {
+		ep, err := p2prpc.ParsePeer(raw, defaultHTTP)
+		if err != nil {
+			slog.Warn("p2p-rpc ignoring invalid peer entry", "peer", raw, "error", err)
+			continue
 		}
-		return fmt.Sprintf("%.2f", math.Round(gib*100)/100)
-	}
 
-	if plan.LocalFreeVRAMBytes > 0 {
-		weights = append(weights, toWeight(plan.LocalFreeVRAMBytes))
-	}
-	for _, l := range leases {
-		addrs = append(addrs, l.Endpoint.RPCAddr)
-		weights = append(weights, toWeight(l.FreeVRAMBytes))
-	}
+		wg.Add(1)
+		go func(ep p2prpc.PeerEndpoint) {
+			defer wg.Done()
 
-	params = append(params, "--rpc", strings.Join(addrs, ","))
-	if len(weights) > 1 {
-		params = append(params, "--tensor-split", strings.Join(weights, ","))
-	}
-	return params
-}
+			probeCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
 
-// EnsureRPCLibraryEnv ensures GGML_BACKEND_PATH and LD_LIBRARY_PATH include
-// Ollama's lib/ollama directory so llama-server dynamically loads libggml-rpc.so.
-func EnsureRPCLibraryEnv(env []string) []string {
-	libDir := findOllamaLibDir()
-	if libDir == "" {
-		return env
-	}
-	env = upsertEnvPath(env, "GGML_BACKEND_PATH", libDir)
-	env = upsertEnvPath(env, "LD_LIBRARY_PATH", libDir)
-	return env
-}
-
-func findOllamaLibDir() string {
-	if exe, err := os.Executable(); err == nil {
-		cand := filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "lib", "ollama"))
-		if info, err := os.Stat(cand); err == nil && info.IsDir() {
-			return cand
-		}
-	}
-	if info, err := os.Stat("/usr/local/lib/ollama"); err == nil && info.IsDir() {
-		return "/usr/local/lib/ollama"
-	}
-	return ""
-}
-
-func upsertEnvPath(env []string, key, dir string) []string {
-	prefix := key + "="
-	for i, kv := range env {
-		if strings.HasPrefix(kv, prefix) {
-			val := strings.TrimPrefix(kv, prefix)
-			if strings.Contains(val, dir) {
-				return env
+			rtt, err := p2prpc.ProbeTCP(probeCtx, ep.RPCAddr, timeout)
+			if err != nil {
+				slog.Warn("p2p-rpc peer TCP unreachable (skipping)", "peer", ep.RPCAddr, "error", err)
+				return
 			}
-			if val == "" {
-				env[i] = prefix + dir
-			} else {
-				env[i] = prefix + dir + ":" + val
+
+			st, err := client.FetchStatus(probeCtx, ep)
+			if err != nil {
+				slog.Warn("p2p-rpc peer control-plane status failed (skipping)", "peer", ep.HTTPBase, "error", err)
+				return
 			}
-			return env
-		}
+
+			if !st.WorkerRunning {
+				slog.Warn("p2p-rpc peer worker not running (skipping)", "peer", ep.RPCAddr, "node", st.NodeID)
+				return
+			}
+
+			avail := !st.Leased && !st.LocalBusy && st.FreeVRAMBytes > 0
+			dev := RemotePeerDevice{
+				Endpoint:       ep,
+				PeerNodeID:     st.NodeID,
+				TotalVRAMBytes: st.TotalVRAMBytes,
+				FreeVRAMBytes:  st.FreeVRAMBytes,
+				RTT:            rtt,
+				Available:      avail,
+			}
+
+			slog.Info("p2p-rpc discovered peer GPU",
+				"peer", ep.RPCAddr,
+				"node", st.NodeID,
+				"free_mib", st.FreeVRAMBytes/(1024*1024),
+				"total_mib", st.TotalVRAMBytes/(1024*1024),
+				"rtt", rtt.Round(time.Microsecond).String(),
+				"available", avail,
+			)
+
+			if avail {
+				mu.Lock()
+				results = append(results, dev)
+				mu.Unlock()
+			}
+		}(ep)
 	}
-	return append(env, prefix+dir)
+
+	wg.Wait()
+	return results
 }
