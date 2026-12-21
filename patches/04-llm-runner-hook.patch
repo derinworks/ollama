@@ -1,0 +1,40 @@
+# Hook 4 (Ollama v0.40.24): Wire --rpc, --tensor-split, and library env into llm/llama_server.go
+#
+# Fixes CI compilation error:
+#   - `llm/llama_server.go:486: undefined: s`
+#     In v0.40.24, `startLlamaServer` is a package-level function taking `launch llamaServerLaunchConfig`,
+#     NOT a method with receiver `s`.
+# Fixes env overwrite bug:
+#   - `SetupLlamaServerCommandEnv` replaces `cmd.Env`, so `EnsureRPCLibraryEnv(cmd.Env)` MUST be
+#     called AFTER `SetupLlamaServerCommandEnv(...)`.
+#
+# Step 1: Copy updated llm/rpc_p2p.go (adds SetPendingRPCPlan / ConsumePendingRPCPlan / ClearPendingRPCPlan).
+#
+# Step 2: Edit llm/llama_server.go:
+#
+# A) Add an optional field on `type llamaServerLaunchConfig struct`:
+#
+#    rpcPlan *RPCPlan
+#
+# B) Inside `func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (...)`:
+#
+#    1. Right before `cmd := exec.Command(exe, params...)` (alongside the other append*Args calls):
+#
+#       rpcPlan := launch.rpcPlan
+#       if rpcPlan == nil {
+#           rpcPlan = ConsumePendingRPCPlan(launch.modelPath)
+#       }
+#       params = AppendRPCArgs(params, rpcPlan)
+#
+#    2. Immediately AFTER `SetupLlamaServerCommandEnv(cmd, exe, launch.gpuLibs, launch.extraEnvsForStart())`:
+#
+#       if rpcPlan != nil {
+#           cmd.Env = EnsureRPCLibraryEnv(cmd.Env)
+#       }
+#
+# Note: Do NOT reference `s.rpcPlan` anywhere in `startLlamaServer`, and do NOT change the
+# signature of `NewLlamaServer(...)` so all existing llm/*_test.go and server/sched_test.go tests compile.
+#
+# Verify:
+#   gofmt -w llm/llama_server.go llm/rpc_p2p.go
+#   go test -race ./llm/...

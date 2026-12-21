@@ -79,6 +79,8 @@ type Scheduler struct {
 	getGpuFn        func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo
 	getSystemInfoFn func() ml.SystemInfo
 	waitForRecovery time.Duration
+
+	rpcCoord *RPCCoordinator
 }
 
 // loadedModelsForName returns models still owned by loaded runners. The models
@@ -581,6 +583,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	var rpcPlan *llm.RPCPlan
+	releaseRPCPlan := true
 
 	if llama == nil {
 		var err error
@@ -637,6 +641,35 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
+
+			defer func() {
+				if releaseRPCPlan && rpcPlan != nil && s.rpcCoord != nil {
+					s.rpcCoord.ReleasePlan(rpcPlan)
+				}
+			}()
+
+			if s.rpcCoord != nil {
+				var localFreeVRAM uint64
+				for _, g := range gpus {
+					if g.Library == "rpc" || g.Library == "cpu" {
+						continue
+					}
+					localFreeVRAM += g.FreeMemory
+				}
+				requiredVRAM := EstimateModelVRAM(req.model.ModelPath)
+				var rpcErr error
+				rpcPlan, rpcErr = s.rpcCoord.AcquirePlanForModel(req.ctx, req.model.Name, requiredVRAM, localFreeVRAM)
+				if rpcErr != nil {
+					req.errCh <- rpcErr
+					s.loadedMu.Unlock()
+					return false
+				}
+				if rpcPlan != nil {
+					llm.SetPendingRPCPlan(req.model.ModelPath, rpcPlan)
+					defer llm.ClearPendingRPCPlan(req.model.ModelPath)
+				}
+			}
+
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -802,6 +835,15 @@ iGPUScan:
 	s.loaded[runner.modelKey] = runner
 	slog.Info("loaded runners", "count", len(s.loaded))
 	s.loadedMu.Unlock()
+
+	if rpcPlan != nil && s.rpcCoord != nil {
+		plan := rpcPlan
+		coord := s.rpcCoord
+		runner.releaseRPC = func() {
+			coord.ReleasePlan(plan)
+		}
+		releaseRPCPlan = false
+	}
 
 	go func() {
 		defer runner.refMu.Unlock()
@@ -1433,6 +1475,8 @@ type runnerRef struct {
 	contextShift bool
 	trainContext int
 	*api.Options
+
+	releaseRPC func()
 }
 
 // The refMu must already be held when calling unload
@@ -1448,6 +1492,10 @@ func (runner *runnerRef) unload() {
 	runner.Options = nil
 	runner.gpus = nil
 	runner.contextShift = false
+	if runner.releaseRPC != nil {
+		runner.releaseRPC()
+		runner.releaseRPC = nil
+	}
 }
 
 func (runner *runnerRef) needsReload(ctx context.Context, req *LlmRequest) bool {
@@ -1777,6 +1825,19 @@ func (s *Scheduler) findRunnerToUnload() *runnerRef {
 	// None appear idle, just wait for the one with the shortest duration
 	slog.Debug("no idle runners, picking the shortest duration", "runner_count", len(runnerList), "runner", runnerList[0])
 	return runnerList[0]
+}
+
+func (s *Scheduler) unloadIdleRunners() error {
+	s.loadedMu.Lock()
+	defer s.loadedMu.Unlock()
+	for key, runner := range s.loaded {
+		if runner.refCount > 0 {
+			return fmt.Errorf("local model %s has active requests", runner.modelPath)
+		}
+		runner.unload()
+		delete(s.loaded, key)
+	}
+	return nil
 }
 
 func (s *Scheduler) unloadAllRunners() {

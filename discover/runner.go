@@ -366,6 +366,20 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 		}
 	}
 
+	for _, peer := range ProbeRPCPeers(ctx) {
+		devices = append(devices, ml.DeviceInfo{
+			DeviceID: ml.DeviceID{
+				ID:      "rpc://" + peer.Endpoint.RPCAddr,
+				Library: "rpc",
+			},
+			Name:        "RPC:" + peer.PeerNodeID,
+			Description: "Remote P2P RPC GPU (" + peer.Endpoint.RPCAddr + ")",
+			LibraryPath: []string{ml.LibOllamaPath},
+			TotalMemory: peer.TotalVRAMBytes,
+			FreeMemory:  peer.FreeVRAMBytes,
+		})
+	}
+
 	return append([]ml.DeviceInfo{}, devices...)
 }
 

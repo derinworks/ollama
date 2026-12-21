@@ -1,0 +1,151 @@
+# Hook 5 (Ollama v0.40.24): Wire RPCCoordinator into server/routes.go and server/sched.go
+#
+# Fixes compilation errors:
+#   1. `GenerateRoutes()` has NO `ctx` parameter and must not use `r` before `r := gin.Default()`.
+#   2. `load(...)` in server/sched.go returns `bool`, NOT `error` (`return err` fails to compile).
+#   3. `requiredVRAM` and `localFreeVRAM` were undefined in `load(...)`.
+#   4. `runnerRef.unload()` has receiver `runner *runnerRef`, NOT `s *Scheduler` (`undefined: s`).
+# Fixes lifecycle & lock bugs:
+#   5. `s.sched` is nil when `GenerateRoutes()` runs in `Serve()` — guard `s.sched == nil` in closures,
+#      start/defer-Stop `s.rpcCoord` inside `Serve()` (not `GenerateRoutes()`), and attach `s.sched.rpcCoord`
+#      right after `s.sched` is initialized.
+#   6. Never call `unloadAllRunners()` from a peer lease request (it kills active in-flight requests);
+#      use `s.sched.unloadIdleRunners()` instead.
+#   7. Release `s.loadedMu` before returning `false` on lease error, and guard `rpcPlan` with a `defer`
+#      so failed model loads never leak peer leases.
+#
+# ==============================================================================
+# Part A: server/routes.go
+# ==============================================================================
+#
+# 1) Add field to `type Server struct`:
+#
+#    rpcCoord *RPCCoordinator
+#
+# 2) Inside `func (s *Server) GenerateRoutes() (http.Handler, error)`:
+#    ONLY add these lines AFTER `r := gin.Default()` (after `r` is declared, NO `ctx`, NO `defer Stop()`):
+#
+#    if s.rpcCoord != nil {
+#        s.rpcCoord.RegisterRoutes(r)
+#    }
+#
+# 3) Inside `func Serve(ln net.Listener) error`:
+#
+#    a) Right AFTER `s := &Server{...}` and BEFORE `h, err := s.GenerateRoutes()`:
+#
+#       s.rpcCoord = NewRPCCoordinator(
+#           func(ctx context.Context) (uint64, uint64) {
+#               if s.sched == nil {
+#                   return 0, 0
+#               }
+#               var total, free uint64
+#               for _, g := range s.sched.getGpuFn(ctx, nil) {
+#                   if g.Library == "rpc" || g.Library == "cpu" {
+#                       continue
+#                   }
+#                   total += g.TotalMemory
+#                   free += g.FreeMemory
+#               }
+#               return total, free
+#           },
+#           func(ctx context.Context) error {
+#               if s.sched == nil {
+#                   return nil
+#               }
+#               return s.sched.unloadIdleRunners()
+#           },
+#       )
+#
+#    b) Right AFTER `s.sched = InitScheduler(...)` and `s.sched.Run(schedCtx)`:
+#
+#       if s.rpcCoord != nil {
+#           s.sched.rpcCoord = s.rpcCoord
+#           if err := s.rpcCoord.Start(schedCtx); err != nil {
+#               slog.Warn("p2p-rpc supervisor failed to start", "error", err)
+#           }
+#           defer s.rpcCoord.Stop()
+#       }
+#
+# ==============================================================================
+# Part B: server/sched.go
+# ==============================================================================
+#
+# 1) Add fields:
+#    - On `type Scheduler struct`:
+#        rpcCoord *RPCCoordinator
+#    - On `type runnerRef struct`:
+#        releaseRPC func()
+#
+# 2) Add safe idle-only eviction helper method on `*Scheduler` (place near `unloadAllRunners`):
+#
+#    func (s *Scheduler) unloadIdleRunners() error {
+#        s.loadedMu.Lock()
+#        defer s.loadedMu.Unlock()
+#        for key, runner := range s.loaded {
+#            if runner.refCount > 0 {
+#                return fmt.Errorf("local model %s has active requests", runner.modelPath)
+#            }
+#            runner.unload()
+#            delete(s.loaded, key)
+#        }
+#        return nil
+#    }
+#    // Note: verify the field name on runnerRef (`runner.modelPath` vs `runner.model.ModelPath`)
+#    // and ensure `"fmt"` is imported in server/sched.go.
+#
+# 3) Inside `func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, ...) bool`:
+#    Right BEFORE calling `s.newServerFn(...)` (NOTE: check whether `s.loadedMu` is held at that exact line;
+#    if held, unlock it before returning `false` on error, or acquire `rpcPlan` before locking `s.loadedMu`):
+#
+#    var rpcPlan *llm.RPCPlan
+#    releaseRPCPlan := true
+#    defer func() {
+#        if releaseRPCPlan && rpcPlan != nil && s.rpcCoord != nil {
+#            s.rpcCoord.ReleasePlan(rpcPlan)
+#        }
+#    }()
+#
+#    if s.rpcCoord != nil {
+#        var localFreeVRAM uint64
+#        for _, g := range gpus {
+#            if g.Library == "rpc" || g.Library == "cpu" {
+#                continue
+#            }
+#            localFreeVRAM += g.FreeMemory
+#        }
+#        requiredVRAM := EstimateModelVRAM(req.model.ModelPath)
+#        var rpcErr error
+#        rpcPlan, rpcErr = s.rpcCoord.AcquirePlanForModel(req.ctx, req.model.Name, requiredVRAM, localFreeVRAM)
+#        if rpcErr != nil {
+#            // IMPORTANT: if s.loadedMu is locked here, unlock it before returning!
+#            req.errCh <- rpcErr
+#            return false
+#        }
+#        if rpcPlan != nil {
+#            llm.SetPendingRPCPlan(req.model.ModelPath, rpcPlan)
+#            defer llm.ClearPendingRPCPlan(req.model.ModelPath)
+#        }
+#    }
+#
+#    And right AFTER `pending` / `runner` is created and stored in `s.loaded`:
+#
+#    if rpcPlan != nil && s.rpcCoord != nil {
+#        plan := rpcPlan
+#        coord := s.rpcCoord
+#        pending.releaseRPC = func() {
+#            coord.ReleasePlan(plan)
+#        }
+#        releaseRPCPlan = false
+#    }
+#
+# 4) Inside `func (runner *runnerRef) unload()`:
+#    (No `s` receiver needed — uses the closure attached to `runner`!)
+#
+#    if runner.releaseRPC != nil {
+#        runner.releaseRPC()
+#        runner.releaseRPC = nil
+#    }
+#
+# Verify:
+#   gofmt -w server/routes.go server/sched.go server/rpc_p2p.go
+#   go test -race ./server/...

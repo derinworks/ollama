@@ -1,0 +1,176 @@
+name: Release Linux P2P RPC Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      enable_cuda:
+        description: "Compile NVIDIA CUDA backend alongside CPU + GGML_RPC"
+        type: boolean
+        default: true
+      cuda_architectures:
+        description: "Semicolon-separated CUDA SM targets (keep compact to stay under free-tier time & 2 GiB asset limits)"
+        type: string
+        default: "75;80;86;89;120"
+      release_tag:
+        description: "Optional tag name to publish a GitHub Release on manual dispatch (leave empty to upload build artifact only)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-p2p-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      ENABLE_CUDA: ${{ inputs.enable_cuda != '' && inputs.enable_cuda || 'true' }}
+      CUDA_ARCHITECTURES: ${{ inputs.cuda_architectures || '75;80;86;89;120' }}
+      CUDA_NVCC_THREADS: "2"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: "4G"
+
+    steps:
+      - name: Free GitHub-hosted runner disk space (~25-30 GB reclaimed)
+        run: |
+          set -euo pipefail
+          echo "Disk before cleanup:"
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/share/swift \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/julia* \
+            /usr/share/miniconda \
+            /var/cache/apt/archives/*.deb || true
+          docker system prune -af --volumes || true
+          echo "Disk after cleanup:"
+          df -h /
+
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+            SHOULD_RELEASE="true"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            VERSION="${{ inputs.release_tag }}"
+            SHOULD_RELEASE="true"
+          else
+            VERSION="v0.0.0-dev-${GITHUB_SHA::7}"
+            SHOULD_RELEASE="false"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "should_release=${SHOULD_RELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Go matching go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cache ccache objects (keyed by LLAMA_CPP_VERSION + CUDA arch)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-linux-amd64-${{ env.ENABLE_CUDA }}-${{ env.CUDA_ARCHITECTURES }}-${{ hashFiles('LLAMA_CPP_VERSION', 'CMakeLists.txt', 'llama/server/CMakeLists.txt') }}
+          restore-keys: |
+            ccache-linux-amd64-${{ env.ENABLE_CUDA }}-${{ env.CUDA_ARCHITECTURES }}-
+            ccache-linux-amd64-${{ env.ENABLE_CUDA }}-
+
+      - name: Install native build toolchain (slim CUDA without samples/ROCm bloat)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            ninja-build \
+            ccache \
+            pkg-config \
+            git \
+            curl \
+            zstd \
+            ca-certificates
+
+          if [[ "${ENABLE_CUDA}" == "true" ]]; then
+            curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+            sudo dpkg -i cuda-keyring_1.1-1_all.deb
+            rm -f cuda-keyring_1.1-1_all.deb
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              cuda-nvcc-12-8 \
+              cuda-cudart-dev-12-8 \
+              libcublas-dev-12-8
+            echo "/usr/local/cuda-12.8/bin" >> "${GITHUB_PATH}"
+            echo "CUDA_PATH=/usr/local/cuda-12.8" >> "${GITHUB_ENV}"
+            echo "CUDAToolkit_ROOT=/usr/local/cuda-12.8" >> "${GITHUB_ENV}"
+          fi
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          df -h /
+
+      - name: Run unit tests for P2P RPC coordinator
+        run: |
+          go test -v -race ./p2prpc/...
+
+      - name: Build and package Linux P2P RPC installation bundle
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          chmod +x scripts/build_linux_p2p.sh scripts/install_p2p_linux.sh
+          ./scripts/build_linux_p2p.sh
+
+      - name: Verify bundle size (< 2 GiB GitHub Release cap) and RPC symbols
+        run: |
+          set -euo pipefail
+          ls -lh dist/release/
+          for f in dist/release/*.tar.zst dist/release/*.tgz; do
+            SIZE_BYTES=$(stat -c%s "$f")
+            MAX_BYTES=$((2000 * 1024 * 1024))
+            if (( SIZE_BYTES > MAX_BYTES )); then
+              echo "ERROR: $f ($SIZE_BYTES bytes) exceeds safe 2 GiB GitHub Release asset limit!"
+              exit 1
+            fi
+          done
+          cat dist/release/sha256sums.txt
+
+      - name: Upload workflow artifact (manual non-tag dry runs)
+        if: steps.meta.outputs.should_release == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollama-p2p-rpc-linux-amd64-${{ steps.meta.outputs.version }}
+          path: |
+            dist/release/ollama-p2p-rpc-linux-amd64.tar.zst
+            dist/release/sha256sums.txt
+          retention-days: 7
+
+      - name: Publish Linux bundle to fork GitHub Releases
+        if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.version }}
+          name: "Ollama P2P RPC ${{ steps.meta.outputs.version }} (Linux amd64)"
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.version, '-rc') || contains(steps.meta.outputs.version, '-alpha') || contains(steps.meta.outputs.version, '-beta') }}
+          generate_release_notes: true
+          files: |
+            dist/release/ollama-p2p-rpc-linux-amd64.tar.zst
+            dist/release/ollama-p2p-rpc-linux-amd64.tgz
+            dist/release/sha256sums.txt
+            scripts/install_p2p_linux.sh
