@@ -123,19 +123,6 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 			cancel()
 		}
 
-		for _, peer := range ProbeRPCPeers(ctx) {
-			devices = append(devices, ml.DeviceInfo{
-				DeviceID: ml.DeviceID{
-					ID:      "rpc://" + peer.Endpoint.RPCAddr,
-					Library: "rpc",
-				},
-				Name:        "RPC:" + peer.PeerNodeID,
-				Description: "Remote P2P RPC GPU (" + peer.Endpoint.RPCAddr + ")",
-				TotalMemory: peer.TotalVRAMBytes,
-				FreeMemory:  peer.FreeVRAMBytes,
-			})
-		}
-
 		devices = filterIntegratedGPUs(devices)
 
 		// In the second pass, we more deeply initialize the GPUs to weed out devices that
@@ -377,6 +364,20 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 				slog.Warn("unable to refresh free memory, using old values")
 			}
 		}
+	}
+
+	for _, peer := range ProbeRPCPeers(ctx) {
+		devices = append(devices, ml.DeviceInfo{
+			DeviceID: ml.DeviceID{
+				ID:      "rpc://" + peer.Endpoint.RPCAddr,
+				Library: "rpc",
+			},
+			Name:        "RPC:" + peer.PeerNodeID,
+			Description: "Remote P2P RPC GPU (" + peer.Endpoint.RPCAddr + ")",
+			LibraryPath: []string{ml.LibOllamaPath},
+			TotalMemory: peer.TotalVRAMBytes,
+			FreeMemory:  peer.FreeVRAMBytes,
+		})
 	}
 
 	return append([]ml.DeviceInfo{}, devices...)

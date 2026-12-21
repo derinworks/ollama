@@ -114,6 +114,7 @@ type Server struct {
 	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
+	rpcCoord      *RPCCoordinator
 }
 
 func init() {
@@ -2396,32 +2397,6 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 		return nil, err
 	}
 
-	rpcCoord := NewRPCCoordinator(
-		func(ctx context.Context) (uint64, uint64) {
-			var total, free uint64
-			for _, g := range s.sched.getGpuFn(ctx, nil) {
-				if g.Library == "rpc" || g.Library == "cpu" {
-					continue
-				}
-				total += g.TotalMemory
-				free += g.FreeMemory
-			}
-			return total, free
-		},
-		func(ctx context.Context) error {
-			s.sched.unloadAllRunners() // Evict idle local models before handing VRAM to peer
-			return nil
-		},
-	)
-	if rpcCoord != nil {
-		if err := rpcCoord.Start(ctx); err != nil {
-			slog.Warn("p2p-rpc supervisor failed to start", "error", err)
-		}
-		defer rpcCoord.Stop()
-		rpcCoord.RegisterRoutes(r)
-		s.sched.rpcCoord = rpcCoord
-	}
-
 	corsConfig := cors.DefaultConfig()
 	corsConfig.AllowWildcard = true
 	corsConfig.AllowBrowserExtensions = true
@@ -2521,6 +2496,10 @@ func (s *Server) GenerateRoutes() (http.Handler, error) {
 	// Inference (Anthropic compatibility)
 	r.POST("/v1/messages", s.withInferenceRequestLogging("/v1/messages", cloudPassthroughMiddleware(cloudErrRemoteInferenceUnavailable), middleware.AnthropicMessagesMiddleware(lookupThinking), s.ChatHandler)...)
 
+	if s.rpcCoord != nil {
+		s.rpcCoord.RegisterRoutes(r)
+	}
+
 	return r, nil
 }
 
@@ -2591,6 +2570,29 @@ func Serve(ln net.Listener) error {
 		slog.Warn("OLLAMA_EXPERIMENT=client2 is no longer available. Please remove this environment.")
 	}
 
+	s.rpcCoord = NewRPCCoordinator(
+		func(ctx context.Context) (uint64, uint64) {
+			if s.sched == nil {
+				return 0, 0
+			}
+			var total, free uint64
+			for _, g := range s.sched.getGpuFn(ctx, nil) {
+				if g.Library == "rpc" || g.Library == "cpu" {
+					continue
+				}
+				total += g.TotalMemory
+				free += g.FreeMemory
+			}
+			return total, free
+		},
+		func(ctx context.Context) error {
+			if s.sched == nil {
+				return nil
+			}
+			return s.sched.unloadIdleRunners()
+		},
+	)
+
 	h, err := s.GenerateRoutes()
 	if err != nil {
 		return err
@@ -2635,6 +2637,14 @@ func Serve(ln net.Listener) error {
 	}
 
 	s.sched.Run(schedCtx)
+
+	if s.rpcCoord != nil {
+		s.sched.rpcCoord = s.rpcCoord
+		if err := s.rpcCoord.Start(schedCtx); err != nil {
+			slog.Warn("p2p-rpc supervisor failed to start", "error", err)
+		}
+		defer s.rpcCoord.Stop()
+	}
 
 	// register the experimental webp decoder
 	// so webp images can be used in multimodal inputs

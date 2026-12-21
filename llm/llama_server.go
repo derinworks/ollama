@@ -194,9 +194,6 @@ type llamaServerRunner struct {
 	launch                  llamaServerLaunchConfig
 	output                  *memoryParsingWriter
 	mmprojOffloadOOMRetried bool
-
-	// For RPC support
-	rpcPlan *RPCPlan
 }
 
 type llamaServerLaunchConfig struct {
@@ -217,6 +214,7 @@ type llamaServerLaunchConfig struct {
 	gpuLibs              []string
 	extraEnvs            map[string]string
 	forceNoMMProjOffload bool
+	rpcPlan              *RPCPlan
 }
 
 func newLlamaServerHTTPClient() *http.Client {
@@ -483,12 +481,14 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
 
-	params = AppendRPCArgs(params, s.rpcPlan)
+	rpcPlan := launch.rpcPlan
+	if rpcPlan == nil {
+		rpcPlan = ConsumePendingRPCPlan(launch.modelPath)
+	}
+	params = AppendRPCArgs(params, rpcPlan)
 
 	// Set up library paths for GPU backend discovery
 	cmd = exec.Command(exe, params...)
-
-	cmd.Env = EnsureRPCLibraryEnv(cmd.Env)
 
 	if out != nil {
 		// os/exec serializes Write calls when stdout and stderr share a writer.
@@ -497,6 +497,10 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 	cmd.SysProcAttr = LlamaServerSysProcAttr
 	SetupLlamaServerCommandEnv(cmd, exe, launch.gpuLibs, launch.extraEnvsForStart())
+
+	if rpcPlan != nil {
+		cmd.Env = EnsureRPCLibraryEnv(cmd.Env)
+	}
 
 	slog.Info("starting llama-server", "cmd", cmd)
 	slog.Debug("subprocess", "", filteredEnv(cmd.Env))
